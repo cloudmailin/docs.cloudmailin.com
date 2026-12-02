@@ -1,0 +1,241 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: "AWS::Serverless-2016-10-31"
+Description: "Create a documentation distribution"
+Parameters:
+  BucketName:
+    Type: String
+    Description: Name of an existing EC2 KeyPair to enable SSH access to the ECS instances.
+  BlogPath:
+    Type: String
+    Default: blog.cloudmailin.com
+  HostedZoneId:
+    Type: String
+    Description: The hosted zone ID for the hosted zone
+    Default: Z1VN1Z1381143D
+
+Resources:
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    # DeletionPolicy: Retain
+    Properties:
+      BucketName: !Ref 'BucketName'
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: error/index.html
+
+  CloudFrontOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${BucketName}-OAC'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref BucketName
+      SubjectAlternativeNames:
+        - !Ref BlogPath
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref BucketName
+          HostedZoneId: !Ref HostedZoneId
+        - DomainName: !Ref BlogPath
+          HostedZoneId: !Ref HostedZoneId
+
+  CloudFront:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: [Certificate, WebsiteBucket, URIFunction, HostValidatorFunction, CloudFrontOriginAccessControl]
+    Properties:
+      DistributionConfig:
+        Aliases:
+          - !Ref 'BucketName'
+          - !Ref BlogPath
+        CustomErrorResponses:
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /error/index.html
+        DefaultCacheBehavior:
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+          LambdaFunctionAssociations:
+            - EventType: viewer-request
+              LambdaFunctionARN: !Ref HostValidatorFunction.Version
+            - EventType: origin-request
+              LambdaFunctionARN: !Ref URIFunction.Version
+          TargetOriginId: !Ref WebsiteBucket
+          ViewerProtocolPolicy: 'redirect-to-https'
+          DefaultTTL: 0
+          MaxTTL: 0
+          MinTTL: 0
+          # https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-response-headers-policies.html#attaching-managed-response-headers-policies
+          ResponseHeadersPolicyId: e61eb60c-9c35-4d20-a928-2b84e02af89c
+        DefaultRootObject: 'index.html'
+        Enabled: true
+        Origins:
+          - Id: !Ref WebsiteBucket
+            DomainName: !GetAtt [WebsiteBucket, 'DomainName']
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !GetAtt CloudFrontOriginAccessControl.Id
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          MinimumProtocolVersion: TLSv1.2_2021
+          SslSupportMethod: sni-only
+
+  WebsiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DependsOn: CloudFront
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: 's3:GetObject'
+            Resource: !Sub 'arn:aws:s3:::${WebsiteBucket}/*'
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFront}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub 'arn:aws:s3:::${WebsiteBucket}'
+              - !Sub 'arn:aws:s3:::${WebsiteBucket}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  domain:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref BucketName
+      ResourceRecords:
+      - !GetAtt [CloudFront, 'DomainName']
+      TTL: '60'
+      Type: CNAME
+
+  blogDomain:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref BlogPath
+      ResourceRecords:
+      - !GetAtt [CloudFront, 'DomainName']
+      TTL: '60'
+      Type: CNAME
+
+  LambdaEdgeFunctionRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      Path: "/"
+      ManagedPolicyArns:
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          -
+            Sid: "AllowLambdaServiceToAssumeRole"
+            Effect: "Allow"
+            Action:
+              - "sts:AssumeRole"
+            Principal:
+              Service:
+                - "lambda.amazonaws.com"
+                - "edgelambda.amazonaws.com"
+
+  URIFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      AutoPublishAlias: live
+      Handler: index.handler
+      Role: !GetAtt [LambdaEdgeFunctionRole, 'Arn']
+      Runtime: nodejs20.x
+      InlineCode: |
+        'use strict';
+        exports.handler = (event, context, callback) => {
+          // Extract the request from the CloudFront event that is sent to Lambda@Edge
+          var request = event.Records[0].cf.request;
+
+          // Extract the URI from the request
+          var olduri = request.uri;
+
+          // Match any '/' that occurs at the end of a URI. Replace it with a default index
+          var newuri = olduri.replace(/\/$/, '\/index.html');
+
+          // Log the URI as received by CloudFront and the new URI to be used to fetch from origin
+          console.log("Old URI: " + olduri);
+          console.log("New URI: " + newuri);
+
+          // Replace the received URI with the URI that includes the index page
+          request.uri = newuri;
+
+          // Return to CloudFront
+          return callback(null, request);
+        };
+
+  HostValidatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      AutoPublishAlias: live
+      Handler: index.handler
+      Role: !GetAtt [LambdaEdgeFunctionRole, 'Arn']
+      Runtime: nodejs20.x
+      InlineCode: !Sub |
+        'use strict';
+        exports.handler = (event, context, callback) => {
+          // Extract the request from the CloudFront event that is sent to Lambda@Edge
+          var request = event.Records[0].cf.request;
+          const host = request.headers['host'][0]['value'];
+          console.log(request.headers);
+          console.log("Host: " + host);
+
+          const allowedHosts = [
+            '${BucketName}',
+          ].filter(Boolean);
+
+          // If the host is blog.cloudmailin.com, redirect to the new URL
+          if(host == '${BlogPath}'){
+            console.log("ChangingHost: ");
+
+            const response = {
+              status: '301',
+              statusDescription: 'Found',
+              headers: {
+                location: [{
+                  key: 'Location',
+                  value: 'https://www.cloudmailin.com/blog',
+                }],
+              },
+            };
+
+            return callback(null, response);
+          }
+
+          // If the host is not allowed, return a 403 error
+          if (!allowedHosts.includes(host)) {
+            const response = {
+              status: '403',
+              statusDescription: 'Forbidden',
+              body: 'Access denied - invalid host',
+            };
+            return callback(null, response);
+          }
+
+          return callback(null, request);
+        };
+
+Outputs:
+  Url:
+    Value: !GetAtt [CloudFront, 'DomainName']
+
