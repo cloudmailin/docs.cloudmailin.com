@@ -122,7 +122,7 @@ at the [Queueing Mail] documentation for more information.
 <%= render 'outbound_summary' %>
 
 [PHPMailer]: https://github.com/PHPMailer/PHPMailer
-[Pear Mail]: https://pear.php.net/manual/en/package.mail.mail.send.php
+[Pear Mail]: https://pear.php.net/package/Mail/
 [SwiftMailer]: https://swiftmailer.symfony.com/docs
 [SwiftMailer encrypted SMTP]: https://swiftmailer.symfony.com/docs/sending.html#encrypted-smtp
 [make:mail]: https://laravel.com/php/docs/7.x/mail#generating-mailables
